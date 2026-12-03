@@ -1,3 +1,9 @@
+// Room for the 32 MiB codeword, 16 MiB reconstructed payload, signed metadata,
+// certified result evidence and per-frame prefixes. Limits apply before all I/O.
+const MAX_FRAME: usize = 16777216;
+const MAX_BODY: usize = 16777216;
+const MAX_RECORD: usize = 100663296;
+
 fn ends_sync(name: &[u8], length: usize) -> bool {
     if length > name.len() || length < 5 {
         return false;
@@ -290,6 +296,8 @@ pub fn read_record(store: &Store, height: u64) -> Option<Record> {
         height: height,
         used: 0,
         frames: 0,
+        last_frame: 0,
+        body_used: 0,
         writing: false,
         failed: false,
     })
@@ -300,7 +308,7 @@ pub fn begin_record(store: &mut Store) -> Option<Record> {
         return None;
     }
     let leaf = b".pending-makoto";
-    let handle = open_child(&store, &leaf, 1);
+    let handle = open_child(&store, &leaf, 5);
     if handle < 0 {
         return None;
     }
@@ -311,6 +319,8 @@ pub fn begin_record(store: &mut Store) -> Option<Record> {
         height: store.last_height + 1,
         used: 0,
         frames: 0,
+        last_frame: 0,
+        body_used: 0,
         writing: true,
         failed: false,
     })
@@ -361,27 +371,28 @@ pub fn read_frame(record: &mut Record, out: &mut [u8]) -> Option<usize> {
         return None;
     }
     record.failed = true;
-    if record.used > 524288 - 4 {
+    if record.body_used != 0 || record.used > MAX_RECORD - 4 {
         return None;
     }
     let mut prefix = [0u8; 4];
-    let filled = exact_read(record.handle, &mut prefix, 4);
-    if !filled {
+    let success = exact_read(record.handle, &mut prefix, 4);
+    if !success {
         return None;
     }
     let n = (prefix[0] as usize)
         | ((prefix[1] as usize) << 8)
         | ((prefix[2] as usize) << 16)
         | ((prefix[3] as usize) << 24);
-    if n < 40 || n > 65535 || n > out.len() || n > 524288 - 4 - record.used {
+    if n < 40 || n > MAX_FRAME || n > out.len() || n > MAX_RECORD - 4 - record.used {
         return None;
     }
-    let filled = exact_read(record.handle, &mut out, n);
-    if !filled {
+    let success = exact_read(record.handle, &mut out, n);
+    if !success {
         return None;
     }
-    record.used += n + 4;
+    record.used += 4 + n;
     record.frames += 1;
+    record.last_frame = n;
     record.failed = false;
     Some(n)
 }
@@ -391,72 +402,147 @@ pub fn append_frame(record: &mut Record, data: &[u8], used: usize) -> bool {
         return false;
     }
     record.failed = true;
-    if used < 40 || used > 65535 || used > data.len() || record.used > 524288 - 4 - used {
+    if record.body_used != 0
+        || used < 40
+        || used > MAX_FRAME
+        || used > data.len()
+        || record.used > MAX_RECORD - 4 - used {
         return false;
     }
-    let mut prefix = [0u8; 4];
-    prefix[0] = (used & 255) as u8;
-    prefix[1] = (used >> 8) as u8;
+    let prefix = [
+        (used & 255) as u8,
+        ((used >> 8) & 255) as u8,
+        ((used >> 16) & 255) as u8,
+        ((used >> 24) & 255) as u8,
+    ];
     if !exact_write(record.handle, &prefix, 4) || !exact_write(record.handle, &data, used) {
         return false;
     }
-    record.used += used + 4;
+    record.used += 4 + used;
     record.frames += 1;
+    record.last_frame = used;
     record.failed = false;
     true
 }
 
-fn equal_tail(record: &Record, body: &[u8], used: usize) -> bool
-    uses io
-{
-    if record.failed
+pub fn frame_start(record: &Record, used: usize) -> Option<usize> {
+    if record.handle < 0
+        || record.failed
         || record.frames == 0
-        || used == 0
-        || used > 65535
-        || used > body.len()
-        || record.used > 524288 - used {
+        || record.last_frame != used
+        || record.used < used {
+        return None;
+    }
+    Some(record.used - used)
+}
+
+pub fn read_at(
+    record: &Record,
+    position: usize,
+    out: &mut [u8],
+    start: usize,
+    used: usize,
+) -> bool {
+    if record.handle < 0
+        || record.failed
+        || position > record.used
+        || used > record.used - position
+        || start > out.len()
+        || used > out.len() - start {
         return false;
     }
+    let mut at: usize = 0;
+    while at < used
+        decreases used - at
+    {
+        let n = os_read_at(record.handle, &mut out, start + at, used - at, position + at);
+        if n <= 0 || n as usize > used - at {
+            return false;
+        }
+        at += n as usize;
+    }
+    true
+}
+
+fn equal_piece(handle: i64, data: &[u8], used: usize) -> bool
+    uses io
+{
     let mut chunk = [0u8; 4096];
     let mut at: usize = 0;
     while at < used
-        invariant at <= used
         decreases used - at
     {
         let mut n = used - at;
-        if n > 4096 {
-            n = 4096;
+        if n > chunk.len() {
+            n = chunk.len();
         }
-        let filled = exact_read(record.handle, &mut chunk, n);
+        let filled = exact_read(handle, &mut chunk, n);
         if !filled {
             return false;
         }
         let mut i: usize = 0;
         while i < n
-            invariant i <= n
             decreases n - i
         {
-            if body[at + i] != chunk[i] {
+            if data[at + i] != chunk[i] {
                 return false;
             }
             i += 1;
         }
         at += n;
     }
-    let eof = os_read(record.handle, &mut chunk, 0, 1);
-    eof == 0
+    true
+}
+
+pub fn body_piece(record: &mut Record, data: &[u8], used: usize) -> bool {
+    if record.handle < 0 || record.failed {
+        return false;
+    }
+    record.failed = true;
+    if record.frames == 0
+        || used == 0
+        || used > data.len()
+        || used > MAX_BODY - record.body_used
+        || record.used > MAX_RECORD - record.body_used - used {
+        return false;
+    }
+    let ok = if record.writing {
+        exact_write(record.handle, &data, used)
+    } else {
+        equal_piece(record.handle, &data, used)
+    };
+    if !ok {
+        return false;
+    }
+    record.body_used += used;
+    record.failed = false;
+    true
+}
+
+pub fn finish_replay(record: &mut Record, expected: usize) -> bool {
+    if record.handle < 0 || record.writing {
+        return false;
+    }
+    let mut byte = [0u8; 1];
+    let eof = os_read(record.handle, &mut byte, 0, 1);
+    let ok = !record.failed
+        && record.frames > 0
+        && expected > 0
+        && record.body_used == expected
+        && eof == 0;
+    let closed = os_close(record.handle);
+    record.handle = -1;
+    ok && closed == 0
 }
 
 pub fn finish_read(record: &mut Record, body: &[u8], used: usize) -> bool {
     if record.handle < 0 || record.writing {
         return false;
     }
-    let ok = equal_tail(&record, &body, used);
-    let status = os_close(record.handle);
-    record.handle = -1;
-    ok && status == 0
+    let matched = body_piece(&mut record, &body, used);
+    let done = finish_replay(&mut record, used);
+    matched && done
 }
-
 pub fn discard(store: &mut Store, record: &mut Record) -> bool {
     if record.handle < 0 {
         return false;
@@ -498,11 +584,11 @@ fn link_height(store: &Store, height: u64) -> bool
     os_link(&source, sl, &dest, dl) == 0
 }
 
-pub fn publish(store: &mut Store, record: &mut Record, body: &[u8], used: usize) -> bool {
-    if record.handle < 0 || !record.writing {
-        return false;
-    }
-    if record.owner != store.lock || store.writer != record.handle {
+pub fn commit(store: &mut Store, record: &mut Record, expected: usize) -> bool {
+    if record.handle < 0
+        || !record.writing
+        || record.owner != store.lock
+        || store.writer != record.handle {
         return false;
     }
     let valid = store.lock >= 0
@@ -510,11 +596,9 @@ pub fn publish(store: &mut Store, record: &mut Record, body: &[u8], used: usize)
         && store.last_height + 1 == record.height
         && !record.failed
         && record.frames > 0
-        && used > 0
-        && used <= 65535
-        && used <= body.len()
-        && record.used <= 524288 - used;
-    let durable = valid && exact_write(record.handle, &body, used) && os_sync(record.handle) == 0;
+        && expected > 0
+        && record.body_used == expected;
+    let durable = valid && os_sync(record.handle) == 0;
     let published = durable && link_height(&store, record.height);
     let synced = published && os_sync(store.directory) == 0;
     let cleaned = discard(&mut store, &mut record);
@@ -524,6 +608,14 @@ pub fn publish(store: &mut Store, record: &mut Record, body: &[u8], used: usize)
     synced && cleaned
 }
 
+pub fn publish(store: &mut Store, record: &mut Record, body: &[u8], used: usize) -> bool {
+    if !record.writing || record.owner != store.lock || store.writer != record.handle {
+        return false;
+    }
+    let appended = body_piece(&mut record, &body, used);
+    let done = commit(&mut store, &mut record, used);
+    appended && done
+}
 pub fn close(store: &mut Store) -> bool {
     if store.lock < 0 || store.writer >= 0 {
         return false;
@@ -570,7 +662,17 @@ fn byte_paths_preserve_roots_and_bounds() {
 }
 
 pub fn inactive_record() -> Record {
-    Record { owner: -1, handle: -1, height: 0, used: 0, frames: 0, writing: false, failed: true }
+    Record {
+        owner: -1,
+        handle: -1,
+        height: 0,
+        used: 0,
+        frames: 0,
+        last_frame: 0,
+        body_used: 0,
+        writing: false,
+        failed: true,
+    }
 }
 
 #[test]

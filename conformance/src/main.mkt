@@ -59,6 +59,70 @@ fn replay(store: &Store) -> bool
     equal
 }
 
+// Model the largest systematic body and its 32 MiB original codeword.
+fn large_record(store: &mut Store, writing: bool, frame: &mut [u8]) -> bool
+    uses io
+{
+    let opened = if writing {
+        let candidate = observer_store::begin_record(&mut store);
+        candidate
+    } else {
+        observer_store::read_record(&store, 2)
+    };
+    let mut record = match opened {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let mut i: usize = 0;
+    while i < 128
+        decreases 128 - i
+    {
+        let ok = if writing {
+            frame[0] = i as u8;
+            frame[262143] = (127 - i) as u8;
+            let appended = observer_store::append_frame(&mut record, &frame, 262144);
+            appended
+        } else {
+            let count = observer_store::read_frame(&mut record, &mut frame);
+            count == Some(262144)
+        };
+        let offset = i * 262148 + 4;
+        let mut probe = [0u8; 2];
+        let last = observer_store::read_at(&record, offset + 262143, &mut probe, 1, 1);
+        let past = observer_store::read_at(&record, offset + 262144, &mut probe, 0, 1);
+        if !ok
+            || !last
+            || past
+            || probe[1] != (127 - i) as u8
+            || frame[0] != i as u8
+            || observer_store::frame_start(&record, 262144) != Some(offset)
+            || observer_store::frame_start(&record, 40) != None {
+            return false;
+        }
+        i += 1;
+    }
+    let mut j: usize = 0;
+    while j < 64
+        decreases 64 - j
+    {
+        frame[0] = j as u8;
+        frame[262143] = 77;
+        let piece = observer_store::body_piece(&mut record, &frame, 262144);
+        if !piece {
+            return false;
+        }
+        j += 1;
+    }
+    if writing {
+        let saved = observer_store::commit(&mut store, &mut record, 16777216);
+        return saved;
+    }
+    let replayed = observer_store::finish_replay(&mut record, 16777216);
+    replayed
+}
+
 fn main() -> u8
     uses io
 {
@@ -77,7 +141,9 @@ fn main() -> u8
         }
     };
     let mut ok = false;
-    if mode[0] == 114 {
+    if mode[0] == 76 || mode[0] == 86 {
+        ok = large_record(&mut store, mode[0] == 76, &mut scratch_bytes(262144));
+    } else if mode[0] == 114 {
         ok = replay(&store);
     } else {
         if mode[0] == 119 || mode[0] == 105 || mode[0] == 102 {

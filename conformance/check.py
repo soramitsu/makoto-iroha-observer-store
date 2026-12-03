@@ -58,6 +58,17 @@ def check(binary, work):
         run("n", 2)
         invalid.unlink()
     run("r")
+    store = work / "full"
+    run("L")
+    full = store / height.name
+    assert full.stat().st_size == 128 * (4 + 262144) + 16777216
+    with full.open("rb") as f:
+        assert f.read(4) == struct.pack("<I", 262144)
+    run("V")
+    with full.open("r+b") as f:
+        f.seek(-1, 2)
+        f.write(b"!")
+    run("V", 3)
 
 
 def main():

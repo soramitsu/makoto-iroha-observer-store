@@ -19,6 +19,8 @@ pub struct Record {
     height: u64,
     used: usize,
     frames: usize,
+    last_frame: usize,
+    body_used: usize,
     writing: bool,
     failed: bool,
 }
@@ -41,6 +43,25 @@ pub fn read_frame(record: &mut Record, out: &mut [u8]) -> Option<usize>
 
 /// Append one original network frame to the unpublished transcript.
 pub fn append_frame(record: &mut Record, data: &[u8], used: usize) -> bool
+    uses io;
+
+/// Byte offset of the most recently read or appended frame inside this record.
+pub fn frame_start(record: &Record, used: usize) -> Option<usize>;
+
+/// Read part of the immutable frame transcript without advancing the body cursor.
+pub fn read_at(record: &Record, position: usize, out: &mut [u8], start: usize, used: usize) -> bool
+    uses io;
+
+/// Append a verified body fragment while staging, or compare it during replay.
+pub fn body_piece(record: &mut Record, data: &[u8], used: usize) -> bool
+    uses io;
+
+/// Publish a staged transcript with exactly the expected number of body bytes.
+pub fn commit(store: &mut Store, record: &mut Record, expected: usize) -> bool
+    uses io;
+
+/// Check the streamed body size and EOF, then close the replay record.
+pub fn finish_replay(record: &mut Record, expected: usize) -> bool
     uses io;
 
 /// Compare reconstructed payload bytes against the entire archived tail, then close.
