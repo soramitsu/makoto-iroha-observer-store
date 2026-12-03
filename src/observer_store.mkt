@@ -537,3 +537,13 @@ fn byte_paths_preserve_roots_and_bounds() {
     let short = child_path(&mut out, &local, 2, &local);
     assert root_ok && local_ok && short == None;
 }
+
+pub fn inactive_record() -> Record {
+    Record { owner: -1, handle: -1, height: 0, used: 0, frames: 0, writing: false, failed: true }
+}
+
+#[test]
+fn inactive_record_has_no_owner_or_handle() {
+    let r = inactive_record();
+    assert r.failed && !r.writing && r.handle < 0 && r.owner < 0;
+}

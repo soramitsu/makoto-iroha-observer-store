@@ -58,3 +58,6 @@ pub fn discard(store: &mut Store, record: &mut Record) -> bool
 /// Release the directory and single-writer lock after finishing or discarding open records.
 pub fn close(store: &mut Store) -> bool
     uses io;
+
+/// A closed record placeholder for an observer with no staged exchange.
+pub fn inactive_record() -> Record;
