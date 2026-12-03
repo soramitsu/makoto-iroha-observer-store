@@ -1,0 +1,60 @@
+/// Private directory and writer lock held for replay and publication.
+/// last_height is the contiguous named extent; reverify every record on startup.
+#[derive(Copy)]
+pub struct Store {
+    path: [u8; 1024],
+    length: usize,
+    directory: i64,
+    lock: i64,
+    anchor: u64,
+    pub last_height: u64,
+    writer: i64,
+}
+
+/// An open archived record or unpublished staging file. Always finish or discard it.
+#[derive(Copy)]
+pub struct Record {
+    owner: i64,
+    handle: i64,
+    height: u64,
+    used: usize,
+    frames: usize,
+    writing: bool,
+    failed: bool,
+}
+
+/// Create missing directories, acquire the writer lock and validate the height filenames.
+pub fn open(path: &[u8], length: usize, anchor_height: u64) -> Option<Store>
+    uses io;
+
+/// Open a previously published height for full replay from its first frame.
+pub fn read_record(store: &Store, height: u64) -> Option<Record>
+    uses io;
+
+/// Stage the next height exclusively. A failed or interrupted exchange can be discarded.
+pub fn begin_record(store: &mut Store) -> Option<Record>
+    uses io;
+
+/// Read one original length-prefixed network frame into the provided buffer.
+pub fn read_frame(record: &mut Record, out: &mut [u8]) -> Option<usize>
+    uses io;
+
+/// Append one original network frame to the unpublished transcript.
+pub fn append_frame(record: &mut Record, data: &[u8], used: usize) -> bool
+    uses io;
+
+/// Compare reconstructed payload bytes against the entire archived tail, then close.
+pub fn finish_read(record: &mut Record, body: &[u8], used: usize) -> bool
+    uses io;
+
+/// Append the verified body and atomically publish without replacing any prior height.
+pub fn publish(store: &mut Store, record: &mut Record, body: &[u8], used: usize) -> bool
+    uses io;
+
+/// Close a read record or abandon an incomplete staging file.
+pub fn discard(store: &mut Store, record: &mut Record) -> bool
+    uses io;
+
+/// Release the directory and single-writer lock after finishing or discarding open records.
+pub fn close(store: &mut Store) -> bool
+    uses io;

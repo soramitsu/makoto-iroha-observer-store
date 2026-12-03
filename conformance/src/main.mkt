@@ -1,0 +1,102 @@
+use observer_store::Store;
+
+fn write(store: &mut Store, mode: u8) -> bool
+    uses io
+{
+    let opened = observer_store::begin_record(&mut store);
+    let mut record = match opened {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let mut frame = [0u8; 40];
+    frame[0] = 78;
+    frame[39] = 255;
+    let body = b"verified test payload";
+    let appended = observer_store::append_frame(&mut record, &frame, 40);
+    if !appended {
+        return false;
+    }
+    if mode == 105 {
+        return true;
+    }
+    if mode == 102 {
+        let invalid = observer_store::append_frame(&mut record, &frame, 39);
+        let after = observer_store::append_frame(&mut record, &frame, 40);
+        let saved = observer_store::publish(&mut store, &mut record, &body, body.len());
+        return !invalid && !after && !saved;
+    }
+    let second = observer_store::append_frame(&mut record, &frame, 40);
+    if !second {
+        return false;
+    }
+    let saved = observer_store::publish(&mut store, &mut record, &body, body.len());
+    saved
+}
+
+fn replay(store: &Store) -> bool
+    uses io
+{
+    let body = b"verified test payload";
+    let mut frame = [0u8; 40];
+    let opened = observer_store::read_record(&store, 2);
+    let mut record = match opened {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let a = observer_store::read_frame(&mut record, &mut frame);
+    if a != Some(40) || frame[0] != 78 || frame[39] != 255 {
+        return false;
+    }
+    let b = observer_store::read_frame(&mut record, &mut frame);
+    if b != Some(40) || frame[0] != 78 || frame[39] != 255 {
+        return false;
+    }
+    let equal = observer_store::finish_read(&mut record, &body, body.len());
+    equal
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut mode = [0u8; 1];
+    let mut path = [0u8; 1024];
+    let argc = os_arg(1, &mut mode);
+    let n = os_arg(2, &mut path);
+    if argc != 1 || n <= 0 || n > 1024 {
+        return 1;
+    }
+    let candidate = observer_store::open(&path, n as usize, 1);
+    let mut store = match candidate {
+        Some(v) => v,
+        None => {
+            return 2;
+        }
+    };
+    let mut ok = false;
+    if mode[0] == 114 {
+        ok = replay(&store);
+    } else {
+        if mode[0] == 119 || mode[0] == 105 || mode[0] == 102 {
+            ok = write(&mut store, mode[0]);
+        } else {
+            if mode[0] == 110 {
+                print_uint(store.last_height);
+                println();
+                ok = true;
+            }
+        }
+    }
+    // Exit while staging to exercise a process death between the first frame and the link.
+    if mode[0] == 105 && ok {
+        return 0;
+    }
+    let closed = observer_store::close(&mut store);
+    if !closed || !ok {
+        return 3;
+    }
+    0
+}

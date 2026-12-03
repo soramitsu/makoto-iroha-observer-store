@@ -1,0 +1,13 @@
+[package]
+name = "store_conformance"
+version = "0.1.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.1.0"
+
+[dependencies]
+iroha_observer_store = { path = ".." }
+
+[capabilities]
+io = true

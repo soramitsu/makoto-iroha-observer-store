@@ -1,0 +1,539 @@
+fn ends_sync(name: &[u8], length: usize) -> bool {
+    if length > name.len() || length < 5 {
+        return false;
+    }
+    let i = length - 5;
+    name[i] == 46
+        && name[i + 1] == 115
+        && name[i + 2] == 121
+        && name[i + 3] == 110
+        && name[i + 4] == 99
+}
+
+fn parse_height(name: &[u8], length: usize) -> Option<u64> {
+    if length != 25 || !ends_sync(&name, length) {
+        return None;
+    }
+    let mut height: u64 = 0;
+    let mut i: usize = 0;
+    while i < 20
+        invariant i <= 20
+        decreases 20 - i
+    {
+        let b = name[i];
+        if b < 48 || b > 57 {
+            return None;
+        }
+        let digit = (b - 48) as u64;
+        if height > (u64::MAX - digit) / 10 {
+            return None;
+        }
+        height = height * 10 + digit;
+        i += 1;
+    }
+    Some(height)
+}
+
+fn height_name(height: u64) -> [u8; 25] {
+    let mut out = [0u8; 25];
+    let mut n = height;
+    let mut i: usize = 20;
+    while i > 0
+        invariant i <= 20
+        decreases i
+    {
+        i -= 1;
+        out[i] = (n % 10) as u8 + 48;
+        n /= 10;
+    }
+    out[20] = 46;
+    out[21] = 115;
+    out[22] = 121;
+    out[23] = 110;
+    out[24] = 99;
+    out
+}
+
+fn child_path(out: &mut [u8], base: &[u8], length: usize, name: &[u8]) -> Option<usize> {
+    if length == 0 || length > base.len() || length >= out.len() {
+        return None;
+    }
+    let mut at = length;
+    if base[length - 1] != 47 {
+        at += 1;
+    }
+    if name.len() > out.len() - at {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < length
+        invariant i <= length
+        decreases length - i
+    {
+        out[i] = base[i];
+        i += 1;
+    }
+    if at > length {
+        out[length] = 47;
+    }
+    i = 0;
+    while i < name.len()
+        invariant i <= name.len()
+        decreases name.len() - i
+    {
+        out[at + i] = name[i];
+        i += 1;
+    }
+    Some(at + name.len())
+}
+
+fn make_dirs(path: &[u8], length: usize) -> bool
+    uses io
+{
+    let mut i: usize = 1;
+    while i < length
+        invariant i <= length
+        decreases length - i
+    {
+        if path[i] == 47 && path[i - 1] != 47 {
+            let status = os_mkdir(&path, i);
+            if status != 0 && status != -17 {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    let status = os_mkdir(&path, length);
+    status == 0 || status == -17
+}
+
+fn extent(directory: i64, anchor: u64) -> Option<u64>
+    uses io
+{
+    let mut visited: u64 = 0;
+    let mut highest = anchor;
+    let mut count: u64 = 0;
+    let mut name = [0u8; 1024];
+    while visited < u64::MAX
+        invariant count <= visited
+        decreases u64::MAX - visited
+    {
+        let got = os_dir_next(directory, &mut name);
+        if got < 0 || got > 1024 {
+            return None;
+        }
+        if got == 0 {
+            if highest - anchor != count {
+                return None;
+            }
+            return Some(highest);
+        }
+        let n = got as usize;
+        if ends_sync(&name, n) {
+            let height = match parse_height(&name, n) {
+                Some(value) => value,
+                None => {
+                    return None;
+                }
+            };
+            if height <= anchor {
+                return None;
+            }
+            if height > highest {
+                highest = height;
+            }
+            count += 1;
+        }
+        visited += 1;
+    }
+    None
+}
+
+fn open_child(store: &Store, name: &[u8], mode: u8) -> i64
+    uses io
+{
+    if store.lock < 0 {
+        return -1;
+    }
+    let mut path = [0u8; 1024];
+    let candidate = child_path(&mut path, &store.path, store.length, &name);
+    let n = match candidate {
+        Some(value) => value,
+        None => {
+            return -1;
+        }
+    };
+    os_open(&path, n, mode)
+}
+
+fn remove_pending(store: &Store) -> bool
+    uses io
+{
+    let mut path = [0u8; 1024];
+    let leaf = b".pending-makoto";
+    let candidate = child_path(&mut path, &store.path, store.length, &leaf);
+    let n = match candidate {
+        Some(value) => value,
+        None => {
+            return false;
+        }
+    };
+    let status = os_unlink(&path, n);
+    status == 0 || status == -2
+}
+
+pub fn open(path: &[u8], length: usize, anchor_height: u64) -> Option<Store> {
+    // Longest child is the slash, twenty decimal digits and .sync.
+    if length == 0 || length > path.len() || length > 997 {
+        return None;
+    }
+    let mut copy = [0u8; 1024];
+    let mut i: usize = 0;
+    while i < length
+        invariant i <= length
+        decreases length - i
+    {
+        if path[i] == 0 {
+            return None;
+        }
+        copy[i] = path[i];
+        i += 1;
+    }
+    if !make_dirs(&copy, length) {
+        return None;
+    }
+    let directory = os_open(&copy, length, 2);
+    if directory < 0 {
+        return None;
+    }
+    let mut lock_path = [0u8; 1024];
+    let leaf = b".writer.lock";
+    let candidate = child_path(&mut lock_path, &copy, length, &leaf);
+    let size = match candidate {
+        Some(v) => v,
+        None => {
+            let ignored = os_close(directory);
+            return None;
+        }
+    };
+    let lock = os_open(&lock_path, size, 3);
+    if lock < 0 {
+        let ignored = os_close(directory);
+        return None;
+    }
+    let mut store = Store {
+        path: copy,
+        length: length,
+        directory: directory,
+        lock: lock,
+        anchor: anchor_height,
+        last_height: anchor_height,
+        writer: -1,
+    };
+    if !remove_pending(&store) {
+        let ignored = close(&mut store);
+        return None;
+    }
+    store.last_height = match extent(directory, anchor_height) {
+        Some(v) => v,
+        None => {
+            let ignored = close(&mut store);
+            return None;
+        }
+    };
+    Some(store)
+}
+
+pub fn read_record(store: &Store, height: u64) -> Option<Record> {
+    if height <= store.anchor || height > store.last_height {
+        return None;
+    }
+    let name = height_name(height);
+    let handle = open_child(&store, &name, 0);
+    if handle < 0 {
+        return None;
+    }
+    Some(Record {
+        handle: handle,
+        owner: store.lock,
+        height: height,
+        used: 0,
+        frames: 0,
+        writing: false,
+        failed: false,
+    })
+}
+
+pub fn begin_record(store: &mut Store) -> Option<Record> {
+    if store.writer >= 0 || store.last_height == u64::MAX {
+        return None;
+    }
+    let leaf = b".pending-makoto";
+    let handle = open_child(&store, &leaf, 1);
+    if handle < 0 {
+        return None;
+    }
+    store.writer = handle;
+    Some(Record {
+        handle: handle,
+        owner: store.lock,
+        height: store.last_height + 1,
+        used: 0,
+        frames: 0,
+        writing: true,
+        failed: false,
+    })
+}
+
+fn exact_read(handle: i64, data: &mut [u8], used: usize) -> bool
+    uses io
+{
+    if used > data.len() {
+        return false;
+    }
+    let mut pos: usize = 0;
+    while pos < used
+        invariant pos <= used
+        decreases used - pos
+    {
+        let n = os_read(handle, &mut data, pos, used - pos);
+        if n <= 0 || n as u64 > (used - pos) as u64 {
+            return false;
+        }
+        pos += n as usize;
+    }
+    true
+}
+
+fn exact_write(handle: i64, data: &[u8], used: usize) -> bool
+    uses io
+{
+    if used > data.len() {
+        return false;
+    }
+    let mut pos: usize = 0;
+    while pos < used
+        invariant pos <= used
+        decreases used - pos
+    {
+        let n = os_write(handle, &data, pos, used - pos);
+        if n <= 0 || n as u64 > (used - pos) as u64 {
+            return false;
+        }
+        pos += n as usize;
+    }
+    true
+}
+
+pub fn read_frame(record: &mut Record, out: &mut [u8]) -> Option<usize> {
+    if record.handle < 0 || record.writing || record.failed {
+        return None;
+    }
+    record.failed = true;
+    if record.used > 524288 - 4 {
+        return None;
+    }
+    let mut prefix = [0u8; 4];
+    let filled = exact_read(record.handle, &mut prefix, 4);
+    if !filled {
+        return None;
+    }
+    let n = (prefix[0] as usize)
+        | ((prefix[1] as usize) << 8)
+        | ((prefix[2] as usize) << 16)
+        | ((prefix[3] as usize) << 24);
+    if n < 40 || n > 65535 || n > out.len() || n > 524288 - 4 - record.used {
+        return None;
+    }
+    let filled = exact_read(record.handle, &mut out, n);
+    if !filled {
+        return None;
+    }
+    record.used += n + 4;
+    record.frames += 1;
+    record.failed = false;
+    Some(n)
+}
+
+pub fn append_frame(record: &mut Record, data: &[u8], used: usize) -> bool {
+    if record.handle < 0 || !record.writing || record.failed {
+        return false;
+    }
+    record.failed = true;
+    if used < 40 || used > 65535 || used > data.len() || record.used > 524288 - 4 - used {
+        return false;
+    }
+    let mut prefix = [0u8; 4];
+    prefix[0] = (used & 255) as u8;
+    prefix[1] = (used >> 8) as u8;
+    if !exact_write(record.handle, &prefix, 4) || !exact_write(record.handle, &data, used) {
+        return false;
+    }
+    record.used += used + 4;
+    record.frames += 1;
+    record.failed = false;
+    true
+}
+
+fn equal_tail(record: &Record, body: &[u8], used: usize) -> bool
+    uses io
+{
+    if record.failed
+        || record.frames == 0
+        || used == 0
+        || used > 65535
+        || used > body.len()
+        || record.used > 524288 - used {
+        return false;
+    }
+    let mut chunk = [0u8; 4096];
+    let mut at: usize = 0;
+    while at < used
+        invariant at <= used
+        decreases used - at
+    {
+        let mut n = used - at;
+        if n > 4096 {
+            n = 4096;
+        }
+        let filled = exact_read(record.handle, &mut chunk, n);
+        if !filled {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < n
+            invariant i <= n
+            decreases n - i
+        {
+            if body[at + i] != chunk[i] {
+                return false;
+            }
+            i += 1;
+        }
+        at += n;
+    }
+    let eof = os_read(record.handle, &mut chunk, 0, 1);
+    eof == 0
+}
+
+pub fn finish_read(record: &mut Record, body: &[u8], used: usize) -> bool {
+    if record.handle < 0 || record.writing {
+        return false;
+    }
+    let ok = equal_tail(&record, &body, used);
+    let status = os_close(record.handle);
+    record.handle = -1;
+    ok && status == 0
+}
+
+pub fn discard(store: &mut Store, record: &mut Record) -> bool {
+    if record.handle < 0 {
+        return false;
+    }
+    if record.owner != store.lock || (record.writing && store.writer != record.handle) {
+        return false;
+    }
+    let closed = os_close(record.handle);
+    record.handle = -1;
+    if record.writing {
+        let removed = remove_pending(&store);
+        store.writer = -1;
+        return closed == 0 && removed;
+    }
+    closed == 0
+}
+
+fn link_height(store: &Store, height: u64) -> bool
+    uses io
+{
+    let mut source = [0u8; 1024];
+    let mut dest = [0u8; 1024];
+    let leaf = b".pending-makoto";
+    let candidate = child_path(&mut source, &store.path, store.length, &leaf);
+    let sl = match candidate {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let name = height_name(height);
+    let candidate = child_path(&mut dest, &store.path, store.length, &name);
+    let dl = match candidate {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    os_link(&source, sl, &dest, dl) == 0
+}
+
+pub fn publish(store: &mut Store, record: &mut Record, body: &[u8], used: usize) -> bool {
+    if record.handle < 0 || !record.writing {
+        return false;
+    }
+    if record.owner != store.lock || store.writer != record.handle {
+        return false;
+    }
+    let valid = store.lock >= 0
+        && store.last_height < u64::MAX
+        && store.last_height + 1 == record.height
+        && !record.failed
+        && record.frames > 0
+        && used > 0
+        && used <= 65535
+        && used <= body.len()
+        && record.used <= 524288 - used;
+    let durable = valid && exact_write(record.handle, &body, used) && os_sync(record.handle) == 0;
+    let published = durable && link_height(&store, record.height);
+    let synced = published && os_sync(store.directory) == 0;
+    let cleaned = discard(&mut store, &mut record);
+    if published {
+        store.last_height = record.height;
+    }
+    synced && cleaned
+}
+
+pub fn close(store: &mut Store) -> bool {
+    if store.lock < 0 || store.writer >= 0 {
+        return false;
+    }
+    let directory = os_close(store.directory);
+    let lock = os_close(store.lock);
+    store.directory = -1;
+    store.lock = -1;
+    directory == 0 && lock == 0
+}
+
+#[test]
+fn height_filenames_cover_the_u64_range() {
+    let first = height_name(2);
+    let expected = b"00000000000000000002.sync";
+    let last = height_name(u64::MAX);
+    let overflow = b"18446744073709551616.sync";
+    let invalid = b"0000000000000000000X.sync";
+    let two = parse_height(&first, 25);
+    let maximum = parse_height(&last, 25);
+    let too_big = parse_height(&overflow, 25);
+    let bad_digit = parse_height(&invalid, 25);
+    let truncated = parse_height(&first, 24);
+    assert first == expected
+        && two == Some(2)
+        && maximum == Some(u64::MAX)
+        && too_big == None
+        && bad_digit == None
+        && truncated == None;
+}
+
+#[test]
+fn byte_paths_preserve_roots_and_bounds() {
+    let root = b"/";
+    let local = b"st";
+    let name = b"f";
+    let mut out = [0u8; 4];
+    let one = child_path(&mut out, &root, 1, &name);
+    let root_ok = one == Some(2) && out[0] == 47 && out[1] == 102;
+    let two = child_path(&mut out, &local, 2, &name);
+    let local_ok = two == Some(4) && out[2] == 47 && out[3] == 102;
+    let short = child_path(&mut out, &local, 2, &local);
+    assert root_ok && local_ok && short == None;
+}
