@@ -87,6 +87,39 @@ fn child_path(out: &mut [u8], base: &[u8], length: usize, name: &[u8]) -> Option
     Some(at + name.len())
 }
 
+// Synchronize the parent entry for each newly created directory. Syncing
+// the leaf after publishing a record only persists entries within that leaf.
+fn make_dir(path: &[u8], length: usize) -> bool
+    uses io
+{
+    let status = os_mkdir(&path, length);
+    if status == -17 {
+        return true;
+    }
+    if status != 0 {
+        return false;
+    }
+    let mut end = length;
+    while end > 0 && path[end - 1] == 47
+        decreases end
+    {
+        end -= 1;
+    }
+    while end > 0 && path[end - 1] != 47
+        decreases end
+    {
+        end -= 1;
+    }
+    let dot = b".";
+    let parent = if end == 0 { os_open(&dot, 1, 2) } else { os_open(&path, end, 2) };
+    if parent < 0 {
+        return false;
+    }
+    let synced = os_sync(parent);
+    let closed = os_close(parent);
+    synced == 0 && closed == 0
+}
+
 fn make_dirs(path: &[u8], length: usize) -> bool
     uses io
 {
@@ -96,15 +129,13 @@ fn make_dirs(path: &[u8], length: usize) -> bool
         decreases length - i
     {
         if path[i] == 47 && path[i - 1] != 47 {
-            let status = os_mkdir(&path, i);
-            if status != 0 && status != -17 {
+            if !make_dir(&path, i) {
                 return false;
             }
         }
         i += 1;
     }
-    let status = os_mkdir(&path, length);
-    status == 0 || status == -17
+    make_dir(&path, length)
 }
 
 fn extent(directory: i64, anchor: u64) -> Option<u64>
