@@ -55,6 +55,12 @@ fn replay(store: &Store) -> bool
     if b != Some(40) || frame[0] != 78 || frame[39] != 255 {
         return false;
     }
+    let exact = observer_store::at_body(&record, body.len());
+    let extra = observer_store::at_body(&record, body.len() - 1);
+    let short = observer_store::at_body(&record, body.len() + 1);
+    if exact != Some(true) || extra != Some(false) || short != None {
+        return false;
+    }
     let equal = observer_store::finish_read(&mut record, &body, body.len());
     equal
 }

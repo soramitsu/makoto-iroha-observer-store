@@ -494,6 +494,28 @@ fn equal_piece(handle: i64, data: &[u8], used: usize) -> bool
     true
 }
 
+pub fn at_body(record: &Record, expected: usize) -> Option<bool> {
+    if record.handle < 0
+        || record.writing
+        || record.failed
+        || record.frames == 0
+        || record.body_used != 0
+        || expected == 0
+        || expected > MAX_BODY
+        || record.used > MAX_RECORD - expected {
+        return None;
+    }
+    // Both reads use explicit offsets and leave the sequential transcript cursor untouched.
+    let mut byte = [0u8; 1];
+    let end = record.used + expected;
+    let last = os_read_at(record.handle, &mut byte, 0, 1, end - 1);
+    if last != 1 {
+        return None;
+    }
+    let after = os_read_at(record.handle, &mut byte, 0, 1, end);
+    if after == 0 { Some(true) } else if after == 1 { Some(false) } else { None }
+}
+
 pub fn body_piece(record: &mut Record, data: &[u8], used: usize) -> bool {
     if record.handle < 0 || record.failed {
         return false;

@@ -52,6 +52,12 @@ pub fn frame_start(record: &Record, used: usize) -> Option<usize>;
 pub fn read_at(record: &Record, position: usize, out: &mut [u8], start: usize, used: usize) -> bool
     uses io;
 
+/// For a replaying record before its body, compare the remaining file size with
+/// the certified proposal length. True means exactly that many bytes remain;
+/// false means more received frames remain. None refuses a truncated or unreadable file.
+pub fn at_body(record: &Record, expected: usize) -> Option<bool>
+    uses io;
+
 /// Append a verified body fragment while staging, or compare it during replay.
 pub fn body_piece(record: &mut Record, data: &[u8], used: usize) -> bool
     uses io;
