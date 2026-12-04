@@ -88,3 +88,53 @@ pub fn close(store: &mut Store) -> bool
 
 /// A closed record placeholder for an observer with no staged exchange.
 pub fn inactive_record() -> Record;
+
+/// Owner-locked private history directory for the next height's bounded row files.
+#[derive(Copy)]
+pub struct RowCache {
+    path: [u8; 1024],
+    length: usize,
+    directory: i64,
+    writer: i64,
+    height: u64,
+}
+pub fn inactive_rows() -> RowCache;
+pub fn row_cache(store: &Store) -> RowCache;
+pub fn cached(cache: &RowCache) -> bool;
+/// Append the explicit local source-map declaration before the first original.
+pub fn begin_sources(record: &mut Record) -> bool
+    uses io;
+/// Recognize and consume the exact source-map declaration at the first record position.
+pub fn declared_sources(record: &mut Record) -> Option<bool>
+    uses io;
+/// As at_body with a separately bounded framed provenance trailer preceding the proposal.
+pub fn at_trailer(record: &Record, expected: usize, extra: usize) -> Option<bool>
+    uses io;
+/// Return zero for an absent entry, or its exact original frame size. A different
+/// scope, corrupt size, nonregular file or trailing bytes refuses the entry.
+pub fn load_row(
+    cache: &RowCache,
+    index: usize,
+    scope: &[u8; 32],
+    source: &mut [u8; 48],
+    tag: &mut [u8; 32],
+    out: &mut [u8],
+) -> Option<usize>
+    uses io;
+
+/// Atomically link one authenticated original. The caller binds the local
+/// provenance tag to the scope, original row commitment, index and source.
+pub fn store_row(
+    cache: &RowCache,
+    index: usize,
+    scope: &[u8; 32],
+    source: &[u8; 48],
+    tag: &[u8; 32],
+    data: &[u8],
+    used: usize,
+) -> bool
+    uses io;
+/// Remove provisional row originals once an already published history record
+/// retains those same frames and their separately durable local source map.
+pub fn release_rows(store: &Store, height: u64, chunks: usize) -> bool
+    uses io;

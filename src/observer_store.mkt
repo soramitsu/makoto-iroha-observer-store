@@ -495,6 +495,9 @@ fn equal_piece(handle: i64, data: &[u8], used: usize) -> bool
 }
 
 pub fn at_body(record: &Record, expected: usize) -> Option<bool> {
+    at_trailer(&record, expected, 0)
+}
+pub fn at_trailer(record: &Record, expected: usize, extra: usize) -> Option<bool> {
     if record.handle < 0
         || record.writing
         || record.failed
@@ -502,12 +505,13 @@ pub fn at_body(record: &Record, expected: usize) -> Option<bool> {
         || record.body_used != 0
         || expected == 0
         || expected > MAX_BODY
-        || record.used > MAX_RECORD - expected {
+        || extra > 49250
+        || record.used > MAX_RECORD - expected - extra {
         return None;
     }
     // Both reads use explicit offsets and leave the sequential transcript cursor untouched.
     let mut byte = [0u8; 1];
-    let end = record.used + expected;
+    let end = record.used + expected + extra;
     let last = os_read_at(record.handle, &mut byte, 0, 1, end - 1);
     if last != 1 {
         return None;
@@ -701,4 +705,276 @@ pub fn inactive_record() -> Record {
 fn inactive_record_has_no_owner_or_handle() {
     let r = inactive_record();
     assert r.failed && !r.writing && r.handle < 0 && r.owner < 0;
+}
+
+pub fn inactive_rows() -> RowCache {
+    RowCache { path: [0u8; 1024], length: 0, directory: -1, writer: -1, height: 0 }
+}
+pub fn row_cache(store: &Store) -> RowCache {
+    if store.lock < 0 || store.writer < 0 || store.last_height == u64::MAX {
+        return inactive_rows();
+    }
+    RowCache {
+        path: store.path,
+        length: store.length,
+        directory: store.directory,
+        writer: store.writer,
+        height: store.last_height + 1,
+    }
+}
+pub fn cached(cache: &RowCache) -> bool {
+    cache.directory >= 0 && cache.height > 0
+}
+fn row_name(height: u64, index: usize) -> [u8; 25] {
+    let mut n = height_name(height);
+    let digits = b"0123456789abcdef";
+    n[21] = 114;
+    n[22] = digits[(index >> 8) & 15];
+    n[23] = digits[(index >> 4) & 15];
+    n[24] = digits[index & 15];
+    n
+}
+
+fn open_part(cache: &RowCache, leaf: &[u8], mode: u8) -> i64
+    uses io
+{
+    if !cached(&cache) {
+        return -1;
+    }
+    let mut path = [0u8; 1024];
+    let size = child_path(&mut path, &cache.path, cache.length, &leaf);
+    match size {
+        Some(n) => os_open(&path, n, mode),
+        None => -1,
+    }
+}
+fn unlink_part(cache: &RowCache, leaf: &[u8]) -> i64
+    uses io
+{
+    let mut path = [0u8; 1024];
+    let size = child_path(&mut path, &cache.path, cache.length, &leaf);
+    match size {
+        Some(n) => os_unlink(&path, n),
+        None => -1,
+    }
+}
+fn remove_part(cache: &RowCache, leaf: &[u8]) -> bool
+    uses io
+{
+    let status = unlink_part(&cache, &leaf);
+    status == 0 || status == -2
+}
+fn publish_part(cache: &RowCache, leaf: &[u8], prefix: &[u8], data: &[u8], used: usize) -> bool
+    uses io
+{
+    let staged = b".row-write";
+    let clean = remove_part(&cache, &staged);
+    if !clean {
+        return false;
+    }
+    let fd = open_part(&cache, &staged, 5);
+    if fd < 0 {
+        return false;
+    }
+    let a = exact_write(fd, &prefix, prefix.len());
+    let b = exact_write(fd, &data, used);
+    let synced = os_sync(fd);
+    let closed = os_close(fd);
+    let mut from = [0u8; 1024];
+    let mut to = [0u8; 1024];
+    let start = child_path(&mut from, &cache.path, cache.length, &staged);
+    let end = child_path(&mut to, &cache.path, cache.length, &leaf);
+    let s = match start {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let t = match end {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let linked = a && b && synced == 0 && closed == 0 && os_link(&from, s, &to, t) == 0;
+    let unlinked = remove_part(&cache, &staged);
+    linked && unlinked && os_sync(cache.directory) == 0
+}
+fn row_prefix(scope: &[u8; 32], source: &[u8; 48], tag: &[u8; 32], used: usize) -> [u8; 116] {
+    let mut p = [0u8; 116];
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        p[i] = scope[i];
+        p[80 + i] = tag[i];
+        i += 1;
+    }
+    i = 0;
+    while i < 48
+        decreases 48 - i
+    {
+        p[32 + i] = source[i];
+        i += 1;
+    }
+    i = 0;
+    while i < 4
+        decreases 4 - i
+    {
+        p[112 + i] = ((used >> ((8 * i) as u32)) & 255) as u8;
+        i += 1;
+    }
+    p
+}
+fn live_writer(cache: &RowCache) -> bool
+    uses io
+{
+    let mut unused = [0u8; 1];
+    let live = os_read_at(cache.writer, &mut unused, 0, 0, 0);
+    cached(&cache) && live == 0
+}
+pub fn store_row(
+    cache: &RowCache,
+    index: usize,
+    scope: &[u8; 32],
+    source: &[u8; 48],
+    tag: &[u8; 32],
+    data: &[u8],
+    used: usize,
+) -> bool {
+    if !live_writer(&cache) || index >= 1024 || used < 40 || used > 524288 || used > data.len() {
+        return false;
+    }
+    let name = row_name(cache.height, index);
+    let prefix = row_prefix(&scope, &source, &tag, used);
+    publish_part(&cache, &name, &prefix, &data, used)
+}
+pub fn load_row(
+    cache: &RowCache,
+    index: usize,
+    scope: &[u8; 32],
+    source: &mut [u8; 48],
+    tag: &mut [u8; 32],
+    out: &mut [u8],
+) -> Option<usize> {
+    if !live_writer(&cache) || index >= 1024 {
+        return None;
+    }
+    let name = row_name(cache.height, index);
+    let fd = open_part(&cache, &name, 0);
+    if fd == -2 {
+        return Some(0usize);
+    }
+    if fd < 0 {
+        return None;
+    }
+    let mut p = [0u8; 116];
+    let read = exact_read(fd, &mut p, 116);
+    let used = (p[112] as usize)
+        | ((p[113] as usize) << 8)
+        | ((p[114] as usize) << 16)
+        | ((p[115] as usize) << 24);
+    let mut ok = read && used >= 40 && used <= 524288 && used <= out.len();
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        if p[i] != scope[i] {
+            ok = false;
+        }
+        tag[i] = p[80 + i];
+        i += 1;
+    }
+    i = 0;
+    while i < 48
+        decreases 48 - i
+    {
+        source[i] = p[32 + i];
+        i += 1;
+    }
+    if ok {
+        ok = exact_read(fd, &mut out, used);
+    }
+    let mut tail = [0u8; 1];
+    let eof = os_read(fd, &mut tail, 0, 1);
+    let closed = os_close(fd);
+    if ok && eof == 0 && closed == 0 { Some(used) } else { None }
+}
+pub fn release_rows(store: &Store, height: u64, chunks: usize) -> bool {
+    if chunks == 0
+        || chunks > 1024
+        || height <= store.anchor
+        || height > store.last_height
+        || store.lock < 0
+        || os_sync(store.directory) != 0 {
+        return false;
+    }
+    let published = height_name(height);
+    let file = open_child(&store, &published, 0);
+    if file < 0 || os_close(file) != 0 {
+        return false;
+    }
+    let cache = RowCache {
+        path: store.path,
+        length: store.length,
+        directory: store.directory,
+        writer: -1,
+        height: height,
+    };
+    let mut removed = false;
+    let mut i: usize = 0;
+    while i < chunks
+        decreases chunks - i
+    {
+        let name = row_name(cache.height, i);
+        let status = unlink_part(&cache, &name);
+        if status == 0 {
+            removed = true;
+        } else if status != -2 {
+            return false;
+        }
+        i += 1;
+    }
+    !removed || os_sync(cache.directory) == 0
+}
+
+pub fn begin_sources(record: &mut Record) -> bool {
+    let marker = b"IROHA3_OBSERVER_LOCAL_ORIGINAL_ROW_SOURCES_V1";
+    if record.frames != 0 || record.used != 0 {
+        return false;
+    }
+    append_frame(&mut record, &marker, marker.len())
+}
+pub fn declared_sources(record: &mut Record) -> Option<bool> {
+    if record.handle < 0
+        || record.writing
+        || record.failed
+        || record.frames != 0
+        || record.used != 0 {
+        return None;
+    }
+    let marker = b"IROHA3_OBSERVER_LOCAL_ORIGINAL_ROW_SOURCES_V1";
+    let mut first = [0u8; 4];
+    let prefix = os_read_at(record.handle, &mut first, 0, 4, 4);
+    if prefix != 4 {
+        return None;
+    }
+    if first != [73u8, 82, 79, 72] {
+        return Some(false);
+    }
+    let mut data = [0u8; 128];
+    let n = read_frame(&mut record, &mut data);
+    if n != Some(marker.len()) {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < marker.len()
+        decreases marker.len() - i
+    {
+        if data[i] != marker[i] {
+            return None;
+        }
+        i += 1;
+    }
+    Some(true)
 }

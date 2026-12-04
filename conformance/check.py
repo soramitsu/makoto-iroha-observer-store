@@ -58,6 +58,20 @@ def check(binary, work):
         run("n", 2)
         invalid.unlink()
     run("r")
+    store = work / "pooled"
+    run("P")
+    staged = store / "00000000000000000002.r005"
+    saved = staged.read_bytes()
+    assert len(saved) == 116 + 48 and not (store / height.name).exists()
+    for bad in (saved[:-1], saved+b"x", b"z"+saved[1:]):
+        staged.write_bytes(bad)
+        run("Q", 3)
+        assert not (store / height.name).exists()
+    staged.write_bytes(saved)
+    run("Q")
+    assert not staged.exists()
+    complete = (store / height.name).read_bytes()
+    assert complete[4:].startswith(b"IROHA3_OBSERVER_LOCAL_ORIGINAL_ROW_SOURCES_V1") and complete.endswith(b"hello")
     store = work / "full"
     run("L")
     full = store / height.name

@@ -129,6 +129,89 @@ fn large_record(store: &mut Store, writing: bool, frame: &mut [u8]) -> bool
     replayed
 }
 
+// Exercise crash-safe row files independently of any consensus or transport implementation.
+fn partial_rows(store: &mut Store, stage: bool) -> bool
+    uses io
+{
+    let observed = observer_store::begin_record(&mut store);
+    let mut record = match observed {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let cache = observer_store::row_cache(&store);
+    let scope = [1u8; 32];
+    let peer = [2u8; 48];
+    let tag = [3u8; 32];
+    let row = [4u8; 48];
+    let mut buf = [0u8; 256];
+    let mut origin = [0u8; 48];
+    let mut digest = [0u8; 32];
+    let marked = observer_store::begin_sources(&mut record);
+    if !marked {
+        return false;
+    }
+    let premature = observer_store::release_rows(&store, 2, 6);
+    if premature {
+        return false;
+    }
+    if stage {
+        let missing = observer_store::load_row(
+            &cache,
+            5,
+            &scope,
+            &mut origin,
+            &mut digest,
+            &mut buf,
+        );
+        if missing != Some(0usize) {
+            return false;
+        }
+        let saved = observer_store::store_row(&cache, 5, &scope, &peer, &tag, &row, 48);
+        let second = observer_store::store_row(&cache, 5, &scope, &peer, &tag, &row, 48);
+        return saved && !second;
+    }
+    let other = [8u8; 32];
+    let invalid = observer_store::load_row(&cache, 5, &other, &mut origin, &mut digest, &mut buf);
+    if invalid != None {
+        return false;
+    }
+    let loaded = observer_store::load_row(&cache, 5, &scope, &mut origin, &mut digest, &mut buf);
+    if loaded != Some(48usize) || origin != peer || digest != tag || buf[0] != 4 || buf[47] != 4 {
+        return false;
+    }
+    let added = observer_store::append_frame(&mut record, &buf, 48);
+    let body = b"hello";
+    let committed = observer_store::publish(&mut store, &mut record, &body, 5);
+    if !added || !committed {
+        return false;
+    }
+    let opened = observer_store::read_record(&store, 2);
+    let mut reader = match opened {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let declared = observer_store::declared_sources(&mut reader);
+    let frame = observer_store::read_frame(&mut reader, &mut buf);
+    let boundary = observer_store::at_trailer(&reader, 5, 0);
+    let short = observer_store::at_trailer(&reader, 5, 4);
+    let done = observer_store::finish_read(&mut reader, &body, 5);
+    let stale = observer_store::store_row(&cache, 4, &scope, &peer, &tag, &row, 48);
+    let clean = observer_store::release_rows(&store, 2, 6);
+    if stale {
+        return false;
+    }
+    declared == Some(true)
+        && frame == Some(48usize)
+        && boundary == Some(true)
+        && short == None
+        && done
+        && clean
+}
+
 fn main() -> u8
     uses io
 {
@@ -147,7 +230,9 @@ fn main() -> u8
         }
     };
     let mut ok = false;
-    if mode[0] == 76 || mode[0] == 86 {
+    if mode[0] == 80 || mode[0] == 81 {
+        ok = partial_rows(&mut store, mode[0] == 80);
+    } else if mode[0] == 76 || mode[0] == 86 {
         ok = large_record(&mut store, mode[0] == 76, &mut scratch_bytes(262144));
     } else if mode[0] == 114 {
         ok = replay(&store);
@@ -163,7 +248,7 @@ fn main() -> u8
         }
     }
     // Exit while staging to exercise a process death between the first frame and the link.
-    if mode[0] == 105 && ok {
+    if (mode[0] == 105 || mode[0] == 80) && ok {
         return 0;
     }
     let closed = observer_store::close(&mut store);
